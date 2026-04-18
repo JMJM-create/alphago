@@ -317,6 +317,12 @@ class GoDataset(Dataset):
         self.moves      = data["moves"]       # (N, 2) int8
         self.colors     = data["colors"]      # (N,)   int8
         self.game_ends  = data["game_ends"]   # (G,)   int32
+        # game_winners: (G,) int8 — 0=흑승, 1=백승, -1=불명
+        # 구버전 NPZ 호환: game_winners 없으면 전부 -1(불명)으로 초기화
+        if "game_winners" in data:
+            self.game_winners = data["game_winners"]  # (G,) int8
+        else:
+            self.game_winners = np.full(len(data["game_ends"]), -1, dtype=np.int8)
         self.augment    = augment
 
         N = len(self.moves)
@@ -404,7 +410,17 @@ class GoDataset(Dataset):
                 self.moves, self.colors, game_start, pos_idx, sym
             )
 
-        return torch.from_numpy(features), label
+        # value_target: 현재 플레이어 관점의 게임 결과
+        #   +1.0 = 현재 플레이어 승, -1.0 = 패, 0.0 = 불명
+        gw = int(self.game_winners[game_idx])
+        if gw == -1:
+            value_target = np.float32(0.0)
+        elif gw == int(self.colors[pos_idx]):
+            value_target = np.float32(1.0)
+        else:
+            value_target = np.float32(-1.0)
+
+        return torch.from_numpy(features), label, value_target
 
     def _features_from_snap(self, pos_idx: int, game_start: int, sym: int):
         """

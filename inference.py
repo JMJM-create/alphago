@@ -1,5 +1,5 @@
 """
-학습된 모델로 바둑 착수 추론.
+학습된 PolicyValueNet으로 바둑 착수 추론 및 국면 평가.
 
 불법 착수 마스킹 포함 (Ko 규칙 포함 sgfmill 활용).
 
@@ -10,6 +10,7 @@
     from inference import GoBot
     bot = GoBot("checkpoints/best.pth")
     move = bot.select_move(board, current_color)
+    v    = bot.evaluate(board, board_history, current_color)  # [-1, +1]
 """
 
 import os
@@ -22,14 +23,14 @@ from dataset import (
     board_from_sgfmill,
     features_from_board_history,
 )
-from model import PolicyNet
+from model import PolicyValueNet
 
 PASS_MOVE = None   # pass 착수를 나타내는 sentinel
 
 
 class GoBot:
     """
-    학습된 PolicyNet을 이용한 바둑 봇.
+    학습된 PolicyValueNet을 이용한 바둑 봇.
 
     Parameters
     ----------
@@ -47,11 +48,11 @@ class GoBot:
         self.device = torch.device(device)
         self.temperature = temperature
 
-        self.model = PolicyNet().to(self.device)
-        ckpt = torch.load(ckpt_path, map_location=self.device)
+        self.model = PolicyValueNet().to(self.device)
+        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model"])
         self.model.eval()
-        print(f"Loaded model from {ckpt_path}  (val_acc={ckpt.get('val_acc', '?'):.4f})")
+        print(f"Loaded PolicyValueNet from {ckpt_path}  (val_acc={ckpt.get('val_acc', '?'):.4f})")
 
     def get_legal_mask(self, board: sgfmill.boards.Board, color: str) -> np.ndarray:
         """
@@ -62,13 +63,13 @@ class GoBot:
         for row in range(BOARD_SIZE):
             for col in range(BOARD_SIZE):
                 if board.get(row, col) is not None:
-                    continue  # 이미 돌이 있음
+                    continue
                 test_board = board.copy()
                 try:
                     test_board.play(row, col, color)
                     mask[row * BOARD_SIZE + col] = 1.0
                 except Exception:
-                    pass  # 불법 착수 (자살수, Ko 등)
+                    pass
         return mask
 
     def _make_features(
@@ -77,14 +78,68 @@ class GoBot:
         board_history: list,
         current_color: str,
     ) -> np.ndarray:
-        """
-        sgfmill Board 히스토리를 dataset.py의 공유 함수로 17채널 특징 생성.
-
-        board_history : [가장최근, ..., 7수전] sgfmill.boards.Board 리스트.
-                        없으면 현재 보드만 사용.
-        """
         np_history = [board_from_sgfmill(b) for b in board_history]
         return features_from_board_history(np_history, current_color)
+
+    def _forward(
+        self,
+        board: sgfmill.boards.Board,
+        board_history: list,
+        current_color: str,
+    ):
+        """
+        내부 공용 forward: (log_probs (361,), value scalar) 반환.
+        """
+        features = self._make_features(board, board_history, current_color)
+        x = torch.from_numpy(features).unsqueeze(0).to(self.device)
+
+        with torch.no_grad():
+            with torch.amp.autocast(device_type=self.device.type, enabled=self.device.type == "cuda"):
+                log_probs, value = self.model(x)
+
+        probs_np = torch.exp(log_probs).squeeze(0).cpu().numpy()   # (361,)
+        value_sc = value.squeeze().item()                            # scalar [-1,+1]
+        return probs_np, value_sc
+
+    @torch.no_grad()
+    def evaluate(
+        self,
+        board: sgfmill.boards.Board,
+        board_history: list,
+        current_color: str,
+    ) -> float:
+        """
+        현재 국면의 value 추정 [-1, +1] 반환.
+        +1.0 = 현재 플레이어 승리 예상.
+        """
+        if board_history is None:
+            board_history = [board]
+        _, value_sc = self._forward(board, board_history, current_color)
+        return value_sc
+
+    @torch.no_grad()
+    def policy_probs(
+        self,
+        board: sgfmill.boards.Board,
+        board_history: list,
+        current_color: str,
+        legal_mask: np.ndarray = None,
+    ) -> np.ndarray:
+        """
+        합법 착수 마스킹된 policy 확률 분포 (361,) 반환.
+        """
+        if board_history is None:
+            board_history = [board]
+        probs_np, _ = self._forward(board, board_history, current_color)
+
+        if legal_mask is None:
+            legal_mask = self.get_legal_mask(board, current_color)
+        probs_np = probs_np * legal_mask
+
+        total = probs_np.sum()
+        if total > 1e-9:
+            probs_np /= total
+        return probs_np
 
     @torch.no_grad()
     def select_move(
@@ -100,7 +155,7 @@ class GoBot:
         ----------
         board         : 현재 보드 (sgfmill.boards.Board)
         current_color : 'b' or 'w'
-        board_history : [가장최근, ..., 7수전] Board 리스트 (없으면 현재 보드만 사용)
+        board_history : [가장최근, ..., 7수전] Board 리스트
 
         Returns
         -------
@@ -109,22 +164,10 @@ class GoBot:
         if board_history is None:
             board_history = [board]
 
-        features = self._make_features(board, board_history, current_color)
-        x = torch.from_numpy(features).unsqueeze(0).to(self.device)  # (1,17,19,19)
-
-        with torch.amp.autocast(device_type=self.device.type, enabled=self.device.type == "cuda"):
-            log_probs = self.model(x)  # (1, 361)
-
-        probs = torch.exp(log_probs).squeeze(0).cpu().numpy()  # (361,)
-
-        # 불법 착수 마스킹
-        legal_mask = self.get_legal_mask(board, current_color)
-        probs = probs * legal_mask
+        probs = self.policy_probs(board, board_history, current_color)
 
         if probs.sum() < 1e-9:
-            return PASS_MOVE  # 합법 착수 없음 → pass
-
-        probs /= probs.sum()
+            return PASS_MOVE
 
         if self.temperature <= 0.0:
             move_idx = int(np.argmax(probs))
@@ -152,21 +195,11 @@ class GoBot:
         if board_history is None:
             board_history = [board]
 
-        features = self._make_features(board, board_history, current_color)
-        x = torch.from_numpy(features).unsqueeze(0).to(self.device)
-
-        with torch.no_grad():
-            with torch.amp.autocast(device_type=self.device.type, enabled=self.device.type == "cuda"):
-                log_probs = self.model(x)
-
-        probs = torch.exp(log_probs).squeeze(0).cpu().numpy()
-        legal_mask = self.get_legal_mask(board, current_color)
-        probs = probs * legal_mask
+        probs = self.policy_probs(board, board_history, current_color)
 
         if probs.sum() < 1e-9:
             return []
 
-        probs /= probs.sum()
         top_k_idx = np.argsort(probs)[::-1][:k]
         return [(float(probs[i]), i // BOARD_SIZE, i % BOARD_SIZE) for i in top_k_idx]
 
@@ -181,6 +214,8 @@ if __name__ == "__main__":
         board = sgfmill.boards.Board(BOARD_SIZE)
         move  = bot.select_move(board, "b")
         print(f"Bot first move: {move}")
+        val   = bot.evaluate(board, [board], "b")
+        print(f"Value estimate: {val:.4f}  (0.0 if winner info unknown)")
         top5  = bot.top_k_moves(board, "b", k=5)
         print("Top-5 moves:")
         for prob, r, c in top5:

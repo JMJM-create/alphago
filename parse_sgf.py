@@ -22,13 +22,33 @@ BOARD_SIZE = 19
 PASS_COORD = np.array([-1, -1], dtype=np.int8)
 
 
+def _parse_winner(re_str: str) -> int:
+    """
+    SGF RE 프로퍼티 문자열을 파싱해 승자를 반환.
+
+    반환:
+        0  → 흑(B) 승
+        1  → 백(W) 승
+        -1 → 불명 (무효, 시간패 이외 판단 불가 등)
+    """
+    if not re_str:
+        return -1
+    re_str = re_str.strip().upper()
+    if re_str.startswith("B+"):
+        return 0
+    if re_str.startswith("W+"):
+        return 1
+    return -1
+
+
 def parse_game(sgf_bytes: bytes):
     """
     SGF 바이트 1게임 파싱.
 
     반환:
-        moves  : list of (row, col) or None(pass)
-        colors : list of 0(흑) or 1(백)
+        moves   : list of (row, col) or None(pass)
+        colors  : list of 0(흑) or 1(백)
+        winner  : 0(흑), 1(백), -1(불명)
         skip_reason : None이면 성공, 문자열이면 skip 이유
 
     핸디캡 게임(AB/AW setup stones)은 skip.
@@ -36,19 +56,26 @@ def parse_game(sgf_bytes: bytes):
     try:
         game = sgfmill.sgf.Sgf_game.from_bytes(sgf_bytes)
     except Exception:
-        return None, None, "parse_error"
+        return None, None, -1, "parse_error"
 
     if game.get_size() != BOARD_SIZE:
-        return None, None, "not_19x19"
+        return None, None, -1, "not_19x19"
 
     root = game.get_root()
 
     # 핸디캡 게임 감지: 루트 노드에 AB 또는 AW 프로퍼티 존재
     try:
         if root.get("AB") or root.get("AW"):
-            return None, None, "handicap"
+            return None, None, -1, "handicap"
     except KeyError:
         pass
+
+    # RE 프로퍼티에서 승자 추출
+    try:
+        re_val = root.get("RE")
+        winner = _parse_winner(re_val)
+    except KeyError:
+        winner = -1
 
     board = sgfmill.boards.Board(BOARD_SIZE)
     moves = []
@@ -72,17 +99,17 @@ def parse_game(sgf_bytes: bytes):
                 try:
                     board.play(row, col, color)
                 except Exception:
-                    return None, None, "illegal_move"
+                    return None, None, -1, "illegal_move"
                 moves.append((row, col))
                 colors.append(color_int)
 
     except Exception:
-        return None, None, "replay_error"
+        return None, None, -1, "replay_error"
 
     if not moves:
-        return None, None, "empty_game"
+        return None, None, -1, "empty_game"
 
-    return moves, colors, None
+    return moves, colors, winner, None
 
 
 def parse_all(raw_dir: str, out_path: str) -> dict:
@@ -104,9 +131,10 @@ def parse_all(raw_dir: str, out_path: str) -> dict:
         with open(path, "r", encoding="utf-8", errors="replace") as f:
             total_lines += sum(1 for _ in f)
 
-    all_moves  = []   # list of int8 [row, col]
-    all_colors = []   # list of int8
-    game_ends  = []   # list of int32
+    all_moves   = []   # list of int8 [row, col]
+    all_colors  = []   # list of int8
+    game_ends   = []   # list of int32
+    game_winners = []  # list of int8: 0=흑승, 1=백승, -1=불명
 
     stats = {
         "total": 0,
@@ -119,6 +147,8 @@ def parse_all(raw_dir: str, out_path: str) -> dict:
         "skip_empty_game": 0,
         "total_positions": 0,
         "pass_positions": 0,
+        "winner_known": 0,
+        "winner_unknown": 0,
     }
 
     pos_idx = 0
@@ -133,13 +163,17 @@ def parse_all(raw_dir: str, out_path: str) -> dict:
                         continue
 
                     stats["total"] += 1
-                    moves, colors, reason = parse_game(line.encode("utf-8"))
+                    moves, colors, winner, reason = parse_game(line.encode("utf-8"))
 
                     if reason is not None:
                         stats[f"skip_{reason}"] += 1
                         continue
 
                     stats["success"] += 1
+                    if winner == -1:
+                        stats["winner_unknown"] += 1
+                    else:
+                        stats["winner_known"] += 1
 
                     for mv, col in zip(moves, colors):
                         if mv is None:
@@ -151,12 +185,14 @@ def parse_all(raw_dir: str, out_path: str) -> dict:
                         pos_idx += 1
 
                     game_ends.append(pos_idx)
+                    game_winners.append(winner)
 
     stats["total_positions"] = pos_idx
 
-    moves_arr  = np.array(all_moves,  dtype=np.int8)
-    colors_arr = np.array(all_colors, dtype=np.int8)
-    ends_arr   = np.array(game_ends,  dtype=np.int32)
+    moves_arr    = np.array(all_moves,    dtype=np.int8)
+    colors_arr   = np.array(all_colors,   dtype=np.int8)
+    ends_arr     = np.array(game_ends,    dtype=np.int32)
+    winners_arr  = np.array(game_winners, dtype=np.int8)
 
     os.makedirs(os.path.dirname(out_path), exist_ok=True)
     np.savez_compressed(
@@ -164,6 +200,7 @@ def parse_all(raw_dir: str, out_path: str) -> dict:
         moves=moves_arr,
         colors=colors_arr,
         game_ends=ends_arr,
+        game_winners=winners_arr,
     )
 
     return stats

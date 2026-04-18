@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8">
+  <title>AlphaGo - 바둑</title>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body {
+      background: #1a1a2e;
+      color: #eee;
+      font-family: 'Segoe UI', sans-serif;
+      display: flex;
+      flex-direction: column;
+      align-items: center;
+      min-height: 100vh;
+      padding: 20px;
+    }
+    h1 {
+      font-size: 1.8rem;
+      margin-bottom: 12px;
+      color: #e2b96f;
+      letter-spacing: 2px;
+    }
+    #status-bar {
+      background: #16213e;
+      border: 1px solid #0f3460;
+      border-radius: 8px;
+      padding: 10px 24px;
+      margin-bottom: 14px;
+      font-size: 1rem;
+      min-width: 400px;
+      text-align: center;
+    }
+    #status-bar.game-over { border-color: #e94560; color: #e94560; }
+    #status-bar.my-turn   { border-color: #4ade80; color: #4ade80; }
+    #status-bar.bot-turn  { border-color: #facc15; color: #facc15; }
+
+    .main-area {
+      display: flex;
+      gap: 24px;
+      align-items: flex-start;
+    }
+
+    #board-wrap {
+      position: relative;
+      background: #c8a96e;
+      border-radius: 4px;
+      box-shadow: 0 8px 32px #0008;
+      padding: 20px;
+    }
+    canvas { display: block; cursor: crosshair; }
+    canvas.disabled { cursor: not-allowed; opacity: 0.85; }
+
+    .side-panel {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+      min-width: 160px;
+    }
+    .panel-box {
+      background: #16213e;
+      border: 1px solid #0f3460;
+      border-radius: 8px;
+      padding: 14px;
+    }
+    .panel-box h3 { font-size: 0.85rem; color: #a0aec0; margin-bottom: 8px; }
+    .color-chip {
+      width: 18px; height: 18px;
+      border-radius: 50%;
+      display: inline-block;
+      vertical-align: middle;
+      margin-right: 6px;
+    }
+    .chip-b { background: #111; border: 1px solid #555; }
+    .chip-w { background: #fff; border: 1px solid #999; }
+
+    button {
+      width: 100%;
+      padding: 9px 0;
+      border: none;
+      border-radius: 6px;
+      font-size: 0.95rem;
+      cursor: pointer;
+      transition: opacity 0.15s;
+    }
+    button:disabled { opacity: 0.4; cursor: not-allowed; }
+    #btn-pass { background: #0f3460; color: #eee; }
+    #btn-pass:not(:disabled):hover { background: #1a4d8f; }
+    #btn-new  { background: #e94560; color: #fff; }
+    #btn-new:not(:disabled):hover { background: #c73652; }
+
+    .color-select {
+      display: flex;
+      gap: 8px;
+    }
+    .color-select button {
+      flex: 1;
+      padding: 8px 0;
+      font-size: 0.85rem;
+    }
+    #btn-pick-b { background: #222; color: #fff; border: 2px solid #555; }
+    #btn-pick-w { background: #f0f0f0; color: #111; border: 2px solid #bbb; }
+    #btn-pick-b.selected { border-color: #4ade80; }
+    #btn-pick-w.selected { border-color: #4ade80; }
+
+    #move-log {
+      font-size: 0.78rem;
+      color: #a0aec0;
+      max-height: 200px;
+      overflow-y: auto;
+    }
+    #move-log div { padding: 2px 0; border-bottom: 1px solid #0f3460; }
+
+    #loading {
+      display: none;
+      text-align: center;
+      color: #facc15;
+      font-size: 0.85rem;
+      animation: pulse 1s infinite;
+    }
+    @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+  </style>
+</head>
+<body>
+  <h1>AlphaGo</h1>
+
+  <div id="status-bar">게임을 시작하려면 색을 선택하세요</div>
+
+  <div class="main-area">
+    <!-- 바둑판 -->
+    <div id="board-wrap">
+      <canvas id="goban"></canvas>
+    </div>
+
+    <!-- 사이드 패널 -->
+    <div class="side-panel">
+      <!-- 색 선택 -->
+      <div class="panel-box">
+        <h3>내 색 선택</h3>
+        <div class="color-select">
+          <button id="btn-pick-b" class="selected">● 흑</button>
+          <button id="btn-pick-w">○ 백</button>
+        </div>
+      </div>
+
+      <!-- 정보 -->
+      <div class="panel-box" id="info-box">
+        <h3>대국 정보</h3>
+        <div id="info-player">-</div>
+        <div id="info-bot">-</div>
+      </div>
+
+      <!-- 버튼 -->
+      <button id="btn-new">새 게임</button>
+      <button id="btn-pass" disabled>패스</button>
+
+      <!-- 로딩 -->
+      <div id="loading">봇 생각 중...</div>
+
+      <!-- 기보 -->
+      <div class="panel-box">
+        <h3>기보</h3>
+        <div id="move-log"></div>
+      </div>
+    </div>
+  </div>
+
+<script>
+// ── 상수 ─────────────────────────────────────────────────
+const N        = {{ board_size }};
+const CELL     = 36;          // 격자 간격 px
+const MARGIN   = 20;          // 바둑판 여백
+const CANVAS_SIZE = MARGIN * 2 + CELL * (N - 1);
+const STONE_R  = CELL * 0.46;
+const LAST_R   = 4;           // 마지막 수 표시 반지름
+
+// ── 캔버스 초기화 ─────────────────────────────────────────
+const canvas = document.getElementById("goban");
+canvas.width  = CANVAS_SIZE;
+canvas.height = CANVAS_SIZE;
+const ctx = canvas.getContext("2d");
+
+// ── 상태 ─────────────────────────────────────────────────
+let state = null;     // 서버에서 받은 GameState dict
+let selectedColor = "b";
+let moveCount = 0;
+
+// ── 좌표 변환 ─────────────────────────────────────────────
+// sgfmill: row=0이 아래(남쪽), 화면: y=0이 위
+// → 화면 row = (N-1) - sgfmill_row
+function sgfToScreen(r, c) {
+  return {
+    x: MARGIN + c * CELL,
+    y: MARGIN + (N - 1 - r) * CELL,
+  };
+}
+function screenToSgf(px, py) {
+  const c = Math.round((px - MARGIN) / CELL);
+  const screenRow = Math.round((py - MARGIN) / CELL);
+  const r = N - 1 - screenRow;
+  return { r, c };
+}
+
+// ── 그리기 ────────────────────────────────────────────────
+function drawBoard() {
+  // 배경
+  ctx.fillStyle = "#c8a96e";
+  ctx.fillRect(0, 0, CANVAS_SIZE, CANVAS_SIZE);
+
+  // 격자선
+  ctx.strokeStyle = "#5a3e1b";
+  ctx.lineWidth = 1;
+  for (let i = 0; i < N; i++) {
+    const x = MARGIN + i * CELL;
+    const y = MARGIN + i * CELL;
+    ctx.beginPath(); ctx.moveTo(x, MARGIN); ctx.lineTo(x, MARGIN + (N-1)*CELL); ctx.stroke();
+    ctx.beginPath(); ctx.moveTo(MARGIN, y); ctx.lineTo(MARGIN + (N-1)*CELL, y); ctx.stroke();
+  }
+
+  // 화점 (19로 고정)
+  const stars = [3,9,15];
+  ctx.fillStyle = "#5a3e1b";
+  for (const sr of stars) for (const sc of stars) {
+    const {x, y} = sgfToScreen(sr, sc);
+    ctx.beginPath(); ctx.arc(x, y, 3.5, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function drawStones(stones, lastMove) {
+  for (const s of stones) {
+    const {x, y} = sgfToScreen(s.row, s.col);
+    const isBlack = s.color === "b";
+
+    // 돌 그림자
+    ctx.save();
+    ctx.shadowColor = "rgba(0,0,0,0.4)";
+    ctx.shadowBlur  = 6;
+    ctx.shadowOffsetX = 2;
+    ctx.shadowOffsetY = 2;
+
+    // 돌 본체
+    const grad = ctx.createRadialGradient(x-4, y-4, 1, x, y, STONE_R);
+    if (isBlack) {
+      grad.addColorStop(0, "#6b6b6b");
+      grad.addColorStop(1, "#111");
+    } else {
+      grad.addColorStop(0, "#fff");
+      grad.addColorStop(1, "#ccc");
+    }
+    ctx.fillStyle = grad;
+    ctx.beginPath(); ctx.arc(x, y, STONE_R, 0, Math.PI*2); ctx.fill();
+    ctx.restore();
+  }
+
+  // 마지막 수 표시
+  if (lastMove) {
+    const {x, y} = sgfToScreen(lastMove[0], lastMove[1]);
+    // 해당 위치의 돌 색 찾기
+    const s = (stones || []).find(st => st.row === lastMove[0] && st.col === lastMove[1]);
+    ctx.fillStyle = s && s.color === "b" ? "#fff" : "#e94560";
+    ctx.beginPath(); ctx.arc(x, y, LAST_R, 0, Math.PI*2); ctx.fill();
+  }
+}
+
+function render() {
+  drawBoard();
+  if (state) drawStones(state.stones, state.last_move);
+}
+
+// ── UI 업데이트 ────────────────────────────────────────────
+function updateUI() {
+  if (!state) return;
+
+  const statusEl = document.getElementById("status-bar");
+  const passBtn  = document.getElementById("btn-pass");
+  const isMyTurn = !state.game_over && state.current_color === state.player_color;
+
+  if (state.game_over) {
+    statusEl.textContent = "게임 종료 (양쪽 모두 패스)";
+    statusEl.className = "game-over";
+    passBtn.disabled = true;
+    canvas.classList.add("disabled");
+  } else if (isMyTurn) {
+    const turn = state.current_color === "b" ? "● 흑" : "○ 백";
+    statusEl.textContent = `내 차례 (${turn})`;
+    statusEl.className = "my-turn";
+    passBtn.disabled = false;
+    canvas.classList.remove("disabled");
+  } else {
+    const turn = state.current_color === "b" ? "● 흑" : "○ 백";
+    statusEl.textContent = `봇 차례 (${turn})`;
+    statusEl.className = "bot-turn";
+    passBtn.disabled = true;
+    canvas.classList.add("disabled");
+  }
+
+  const pColor = state.player_color === "b" ? "● 흑" : "○ 백";
+  const bColor = state.bot_color    === "b" ? "● 흑" : "○ 백";
+  document.getElementById("info-player").innerHTML = `<span class="color-chip chip-${state.player_color}"></span>나: ${pColor}`;
+  document.getElementById("info-bot").innerHTML    = `<span class="color-chip chip-${state.bot_color}"></span>봇: ${bColor}`;
+}
+
+function addLog(text) {
+  moveCount++;
+  const log = document.getElementById("move-log");
+  const div = document.createElement("div");
+  div.textContent = `${moveCount}. ${text}`;
+  log.prepend(div);
+}
+
+function setLoading(on) {
+  document.getElementById("loading").style.display = on ? "block" : "none";
+  canvas.classList.toggle("disabled", on);
+}
+
+// ── API 통신 ──────────────────────────────────────────────
+async function apiPost(url, body={}) {
+  const res = await fetch(url, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  return res.json();
+}
+
+async function requestBotMove() {
+  if (!state || state.game_over || state.current_color !== state.bot_color) return;
+  setLoading(true);
+  try {
+    const data = await apiPost("/bot_move");
+    state = data;
+    if (data.last_move) {
+      const r = data.last_move[0], c = data.last_move[1];
+      const colLetter = String.fromCharCode(65 + (c < 8 ? c : c+1)); // I 제외
+      addLog(`봇 ${data.bot_color === "b" ? "●" : "○"} → ${colLetter}${r+1}`);
+    } else {
+      addLog(`봇 패스 (연속 ${data.consecutive_passes}회)`);
+    }
+    render();
+    updateUI();
+  } finally {
+    setLoading(false);
+  }
+}
+
+// ── 이벤트 ────────────────────────────────────────────────
+canvas.addEventListener("click", async (e) => {
+  if (!state || state.game_over) return;
+  if (state.current_color !== state.player_color) return;
+
+  const rect = canvas.getBoundingClientRect();
+  const px = e.clientX - rect.left;
+  const py = e.clientY - rect.top;
+  const {r, c} = screenToSgf(px, py);
+
+  if (r < 0 || r >= N || c < 0 || c >= N) return;
+
+  const data = await apiPost("/move", { row: r, col: c });
+  if (data.error === "illegal_move") {
+    document.getElementById("status-bar").textContent = "불법 착수입니다";
+    return;
+  }
+  if (data.error) return;
+
+  const colLetter = String.fromCharCode(65 + (c < 8 ? c : c+1));
+  addLog(`나 ${data.player_color === "b" ? "●" : "○"} → ${colLetter}${r+1}`);
+  state = data;
+  render();
+  updateUI();
+
+  // 봇 차례이면 자동 호출
+  if (!state.game_over && state.current_color === state.bot_color) {
+    setTimeout(requestBotMove, 100);
+  }
+});
+
+document.getElementById("btn-pass").addEventListener("click", async () => {
+  if (!state || state.game_over) return;
+  const data = await apiPost("/pass_move");
+  addLog(`나 패스 (연속 ${data.consecutive_passes}회)`);
+  state = data;
+  render();
+  updateUI();
+  if (!state.game_over && state.current_color === state.bot_color) {
+    setTimeout(requestBotMove, 100);
+  }
+});
+
+document.getElementById("btn-new").addEventListener("click", async () => {
+  moveCount = 0;
+  document.getElementById("move-log").innerHTML = "";
+  const data = await apiPost("/new_game", { player_color: selectedColor });
+  state = data;
+  render();
+  updateUI();
+
+  // 사람이 백이면 봇(흑)이 먼저
+  if (!state.game_over && state.current_color === state.bot_color) {
+    setTimeout(requestBotMove, 300);
+  }
+});
+
+document.getElementById("btn-pick-b").addEventListener("click", () => {
+  selectedColor = "b";
+  document.getElementById("btn-pick-b").classList.add("selected");
+  document.getElementById("btn-pick-w").classList.remove("selected");
+});
+document.getElementById("btn-pick-w").addEventListener("click", () => {
+  selectedColor = "w";
+  document.getElementById("btn-pick-w").classList.add("selected");
+  document.getElementById("btn-pick-b").classList.remove("selected");
+});
+
+// ── 초기 렌더 ─────────────────────────────────────────────
+render();
+</script>
+</body>
+</html>
