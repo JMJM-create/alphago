@@ -117,8 +117,12 @@ class MCTSNode:
         return self.W / self.N if self.N > 0 else 0.0
 
     def ucb(self, c_puct: float, parent_N: int) -> float:
-        """UCB 점수."""
-        return self.Q + c_puct * self.prior * math.sqrt(parent_N) / (1 + self.N)
+        """
+        UCB 점수.
+        각 노드의 Q는 그 노드의 현재 플레이어 관점이므로,
+        부모가 자식을 선택할 때는 -child.Q (부모 관점으로 변환) 사용.
+        """
+        return -self.Q + c_puct * self.prior * math.sqrt(parent_N) / (1 + self.N)
 
     def best_child(self, c_puct: float) -> "MCTSNode":
         """UCB 최대 자식 선택."""
@@ -175,14 +179,11 @@ class MCTS:
 
         반환: value (현재 플레이어 관점, [-1, +1])
         """
-        # PolicyNet으로 prior 계산
+        # Policy + Value를 단일 forward로 계산 (속도 2배 향상)
         legal_mask = self.bot.get_legal_mask(node.board, node.color)
-        probs = self.bot.policy_probs(
+        probs, value = self.bot.policy_and_value(
             node.board, node.board_history, node.color, legal_mask
         )
-
-        # ValueNet으로 V(s) 계산
-        value = self.bot.evaluate(node.board, node.board_history, node.color)
 
         # 합법 착수별 자식 노드 생성
         legal_moves = [
@@ -194,7 +195,8 @@ class MCTS:
         for move in legal_moves:
             idx = move[0] * BOARD_SIZE + move[1]
             new_board = _apply_move(node.board, move, node.color)
-            new_history = [node.board] + node.board_history[:7]
+            # 자식의 history[0]은 자식의 현재 국면(new_board)이어야 함
+            new_history = [new_board] + node.board_history[:7]
             child = MCTSNode(
                 board         = new_board,
                 color         = _opponent(node.color),
@@ -208,6 +210,7 @@ class MCTS:
         # pass도 항상 가능 (착수할 수 없을 경우 대비)
         if PASS_MOVE not in node.children:
             pass_board   = _apply_move(node.board, PASS_MOVE, node.color)
+            # pass 후 보드는 변하지 않으므로 현재 보드를 history에 추가
             pass_history = [node.board] + node.board_history[:7]
             node.children[PASS_MOVE] = MCTSNode(
                 board         = pass_board,
@@ -264,6 +267,7 @@ class MCTS:
         board_history: list,
         current_color: str,
         temperature: float = 0.0,
+        add_noise: bool = False,
     ):
         """
         MCTS를 실행하고 착수 위치 반환.
@@ -275,6 +279,7 @@ class MCTS:
         current_color : 'b' or 'w'
         temperature   : 0이면 방문 횟수 최대 자식 선택,
                         양수면 방문 횟수 비례 확률 샘플링
+        add_noise     : Dirichlet 노이즈 추가 여부 (self-play 전용, 대국 시 False)
 
         Returns
         -------
@@ -290,34 +295,31 @@ class MCTS:
             board_history = list(board_history),
         )
         self._expand_and_evaluate(root)
-        self._add_dirichlet_noise(root)
+        if add_noise:
+            self._add_dirichlet_noise(root)
 
         # 시뮬레이션 반복
         for _ in range(self.num_simulations):
             self._simulate(root)
 
-        # 착수 선택
+        # 착수 선택: pass 포함 전체 자식 대상으로 방문 횟수 비교
         if not root.children:
             return PASS_MOVE
 
-        moves = [m for m in root.children if m is not PASS_MOVE]
-
-        if not moves:
-            return PASS_MOVE
-
+        all_moves = list(root.children.keys())
         visit_counts = np.array(
-            [root.children[m].N for m in moves], dtype=np.float32
+            [root.children[m].N for m in all_moves], dtype=np.float32
         )
 
         if temperature <= 0.0:
             best_idx = int(np.argmax(visit_counts))
-            return moves[best_idx]
+            return all_moves[best_idx]
         else:
             # 방문 횟수^(1/T) 비례 확률 샘플링
             counts_t = visit_counts ** (1.0 / temperature)
             counts_t /= counts_t.sum()
-            idx = int(np.random.choice(len(moves), p=counts_t))
-            return moves[idx]
+            idx = int(np.random.choice(len(all_moves), p=counts_t))
+            return all_moves[idx]
 
     def get_move_with_stats(
         self,
@@ -343,7 +345,7 @@ class MCTS:
             board_history = list(board_history),
         )
         self._expand_and_evaluate(root)
-        self._add_dirichlet_noise(root)
+        # get_move_with_stats는 디버그용이므로 노이즈 없이 실행
 
         for _ in range(self.num_simulations):
             self._simulate(root)
@@ -360,8 +362,6 @@ class MCTS:
 
         top_moves = []
         for move, child in sorted_children[:5]:
-            if move is None:
-                continue
             top_moves.append({
                 "move"   : move,
                 "visits" : child.N,

@@ -52,7 +52,9 @@ class GoBot:
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
         self.model.load_state_dict(ckpt["model"])
         self.model.eval()
-        print(f"Loaded PolicyValueNet from {ckpt_path}  (val_acc={ckpt.get('val_acc', '?'):.4f})")
+        val_acc = ckpt.get("val_acc")
+        acc_str = f"{val_acc:.4f}" if val_acc is not None else "?"
+        print(f"Loaded PolicyValueNet from {ckpt_path}  (val_acc={acc_str})")
 
     def get_legal_mask(self, board: sgfmill.boards.Board, color: str) -> np.ndarray:
         """
@@ -102,6 +104,37 @@ class GoBot:
         return probs_np, value_sc
 
     @torch.no_grad()
+    def policy_and_value(
+        self,
+        board: sgfmill.boards.Board,
+        board_history: list,
+        current_color: str,
+        legal_mask: np.ndarray = None,
+    ):
+        """
+        Policy 확률 분포 + Value를 단일 forward로 동시 반환.
+        MCTS expansion에서 사용 (forward 2회 → 1회로 단축).
+
+        Returns
+        -------
+        probs_np : np.ndarray (361,) — 합법 착수 마스킹된 정규화 확률
+        value_sc : float            — 현재 플레이어 관점 [-1, +1]
+        """
+        if board_history is None:
+            board_history = [board]
+
+        probs_np, value_sc = self._forward(board, board_history, current_color)
+
+        if legal_mask is None:
+            legal_mask = self.get_legal_mask(board, current_color)
+        probs_np = probs_np * legal_mask
+
+        total = probs_np.sum()
+        if total > 1e-9:
+            probs_np /= total
+        return probs_np, value_sc
+
+    @torch.no_grad()
     def evaluate(
         self,
         board: sgfmill.boards.Board,
@@ -128,17 +161,7 @@ class GoBot:
         """
         합법 착수 마스킹된 policy 확률 분포 (361,) 반환.
         """
-        if board_history is None:
-            board_history = [board]
-        probs_np, _ = self._forward(board, board_history, current_color)
-
-        if legal_mask is None:
-            legal_mask = self.get_legal_mask(board, current_color)
-        probs_np = probs_np * legal_mask
-
-        total = probs_np.sum()
-        if total > 1e-9:
-            probs_np /= total
+        probs_np, _ = self.policy_and_value(board, board_history, current_color, legal_mask)
         return probs_np
 
     @torch.no_grad()

@@ -23,7 +23,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from dataset import GoDataset, build_features, _apply_sym, _transform_coord, BOARD_SIZE, HISTORY_LEN, _SYM_INVERSE
-from model import PolicyNet
+from model import PolicyValueNet
 
 NPZ_PATH = os.path.join("data", "processed", "compact_moves.npz")
 
@@ -153,10 +153,10 @@ def check_dataloader_speed():
         count = 0
         for _ in range(N_BATCH):
             try:
-                feats, labels = next(it)
+                feats, labels, _vt = next(it)
             except StopIteration:
                 it = iter(loader)
-                feats, labels = next(it)
+                feats, labels, _vt = next(it)
             count += 1
         elapsed = time.time() - t0
         per_batch = elapsed / count
@@ -189,7 +189,7 @@ def check_smoke_test():
     loader = DataLoader(ds, batch_size=128, num_workers=2,
                         pin_memory=(device.type == "cuda"), shuffle=True)
 
-    model = PolicyNet().to(device)
+    model = PolicyValueNet().to(device)
     optimizer = torch.optim.Adam(model.parameters(), lr=1e-3)
     loss_fn   = nn.NLLLoss()
 
@@ -204,18 +204,18 @@ def check_smoke_test():
 
     for step in range(100):
         try:
-            feats, labels = next(it)
+            feats, labels, _vt = next(it)
         except StopIteration:
             it = iter(loader)
-            feats, labels = next(it)
+            feats, labels, _vt = next(it)
 
         feats  = feats.to(device)
         labels = labels.to(device, dtype=torch.long)
 
         optimizer.zero_grad()
         with torch.amp.autocast(device_type=device.type, enabled=use_amp):
-            log_probs = model(feats)
-            loss      = loss_fn(log_probs, labels)
+            log_probs, _value = model(feats)
+            loss              = loss_fn(log_probs, labels)
 
         if torch.isnan(loss) or torch.isinf(loss):
             nan_count += 1

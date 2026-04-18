@@ -15,7 +15,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from dataset import GoDataset, load_snapshots_to_shm, cleanup_shm, SNAP_PATH
-from model import PolicyNet, count_parameters
+from model import PolicyValueNet, count_parameters
 
 NPZ      = "data/processed/compact_moves.npz"
 BATCHES  = 50
@@ -43,7 +43,7 @@ def run():
 
     # ── 모델 ──────────────────────────────────────────────
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model  = PolicyNet().to(device)
+    model  = PolicyValueNet().to(device)
     print(f"Device : {device}  |  Params: {count_parameters(model):,}")
     print(f"num_workers={WORKERS}  batch_size={BATCH_SZ}\n")
 
@@ -55,14 +55,14 @@ def run():
     t0 = time.time()
     run_loss, run_correct, n = 0.0, 0, 0
 
-    for feats, labels in loader:
+    for feats, labels, _vt in loader:
         feats  = feats.to(device)
         labels = labels.to(device, dtype=torch.long)
         optimizer.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type,
                                 enabled=(device.type == "cuda")):
-            log_probs = model(feats)
-            loss      = loss_fn(log_probs, labels)
+            log_probs, _value = model(feats)
+            loss              = loss_fn(log_probs, labels)
         scaler.scale(loss).backward()
         scaler.step(optimizer)
         scaler.update()
