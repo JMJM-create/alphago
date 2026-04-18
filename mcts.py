@@ -122,7 +122,7 @@ class MCTSNode:
         각 노드의 Q는 그 노드의 현재 플레이어 관점이므로,
         부모가 자식을 선택할 때는 -child.Q (부모 관점으로 변환) 사용.
         """
-        return -self.Q + c_puct * self.prior * math.sqrt(parent_N) / (1 + self.N)
+        return -self.Q + c_puct * self.prior * math.sqrt(parent_N + 1) / (1 + self.N)
 
     def best_child(self, c_puct: float) -> "MCTSNode":
         """UCB 최대 자식 선택."""

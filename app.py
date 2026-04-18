@@ -21,7 +21,7 @@ from inference import GoBot
 from mcts import MCTS
 
 BOARD_SIZE       = 19
-CKPT_PATH        = "best.pth"
+CKPT_PATH        = "checkpoints/best.pth"
 NUM_SIMULATIONS  = 200   # MCTS 시뮬레이션 횟수 (높을수록 강하지만 느림)
 USE_MCTS         = True  # False로 바꾸면 Policy 단독 착수 (빠름)
 

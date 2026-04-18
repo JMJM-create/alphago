@@ -15,7 +15,7 @@ import torch.nn as nn
 from torch.utils.data import DataLoader
 
 from dataset import GoDataset, load_snapshots_to_shm, cleanup_shm, SNAP_PATH
-from model import PolicyNet
+from model import PolicyValueNet
 
 NPZ      = "data/processed/compact_moves.npz"
 BATCH_SZ = 512
@@ -40,7 +40,7 @@ if __name__ == "__main__":
     ds._open_snapshots()  # 메인 프로세스에서 미리 초기화
 
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-    model  = PolicyNet().to(device)
+    model  = PolicyValueNet().to(device)
     model.train()
     opt    = torch.optim.Adam(model.parameters(), lr=1e-3)
     loss_fn = nn.NLLLoss()
@@ -101,7 +101,7 @@ if __name__ == "__main__":
     def step6():
         opt.zero_grad(set_to_none=True)
         with torch.amp.autocast(device_type=device.type, enabled=(device.type=="cuda")):
-            lp = model(feats_gpu)
+            lp, _ = model(feats_gpu)
             loss = loss_fn(lp, labels_gpu)
         scaler.scale(loss).backward()
         scaler.step(opt)
