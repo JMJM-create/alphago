@@ -1,0 +1,8 @@
+alphago/
+data/
+checkpoints/
+__pycache__/
+*.pyc
+*.pth
+*.npz
+*.npy
